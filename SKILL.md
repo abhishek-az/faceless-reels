@@ -6,10 +6,10 @@ description: Make faceless vertical short videos (Reels/TikTok/Shorts) end to en
 # Faceless Reels
 
 Claude (this session, on the user's subscription) is the script writer. `render.py` does the rest:
-edge-tts voice → Pollinations AI images → ffmpeg zoom/pan → captions burned in → 1080x1920 mp4.
-No API keys.
+edge-tts voice → local GPU images (mflux on Mac, PyTorch CUDA on Windows/Linux with an NVIDIA GPU, Pollinations
+otherwise) → ffmpeg zoom/pan → captions burned in → 1080x1920 mp4. No API keys. Works on macOS and Windows.
 
-Output root: `~/reels/`. Series configs: `~/reels/series/<slug>.json`.
+Output root: `~/reels/` (on Windows, `%USERPROFILE%\reels`). Series configs: `~/reels/series/<slug>.json`.
 
 ## Args
 
@@ -45,23 +45,28 @@ Series config shape:
      Other languages work too; list them with `uvx edge-tts --list-voices`.
 2. **Render.** Run `D=<that dir>; rm -f "$D/progress.txt"; uv run ~/.claude/skills/faceless-reels/render.py "$D"`
    in the background (`run_in_background`). Right after, start a `Monitor` (timeout_ms 1800000) with the same
-   `D=` and this command, which prints a bar each time `progress.txt` changes and exits on done, error or a dead render:
+   `D=` and this command (plain bash, so it works in Git Bash on Windows too). It prints a bar each time
+   `progress.txt` changes, and exits on done or error:
    ```bash
    D=<that dir>; last=; while :; do s=$(cat "$D/progress.txt" 2>/dev/null)
    if [ -n "$s" ] && [ "$s" != "$last" ]; then last=$s
      case $s in error*) echo "$s"; exit 1;; esac
      n=${s%%/*}; t=${s#*/}; t=${t%% *}; f=$((30*n/t))
      echo "[$(printf "%${f}s" | tr ' ' '#')$(printf "%$((30-f))s" | tr ' ' '-')] $s"
-     case $s in *done) exit 0;; esac; continue; fi
-   pgrep -f "[r]ender.py $D" >/dev/null || { sleep 1; [ "$(cat "$D/progress.txt" 2>/dev/null)" != "$last" ] && continue
-     echo "render died without done/error (last: ${last:-nothing}); check its output"; exit 1; }
+     case $s in *done) exit 0;; esac; fi
    sleep 2; done
    ```
-   Relay every Monitor event to the user as a code block containing the bar line.
-   Images are made locally with Z-Image Turbo via mflux (`uv tool install --python 3.12 mflux`, ~6 GB model
-   downloaded on first use): ~20–40 s per image, no watermark, no API. If mflux is missing, the script falls back to
-   Pollinations, which is watermarked and limited to 1 image every 45 s. Images are cached in `work/`, so a re-run
-   only regenerates the missing ones.
+   Relay every Monitor event to the user as a code block containing the bar line. If the render's background
+   task ends before the Monitor reports `done` or `error` (the process was killed), stop the Monitor with TaskStop
+   and read the render output.
+   The first half of the bar covers images and the second half covers scenes (voice, then clip).
+   **Images** are generated locally whenever possible, chosen automatically (set `REELS_IMAGES` to override):
+   - Mac (Apple Silicon): Z-Image Turbo via mflux (`uv tool install --python 3.12 mflux`), ~20–40 s per image.
+   - Windows or Linux with an NVIDIA GPU: Z-Image Turbo via PyTorch CUDA (`gen_images.py`, installed by uv on the
+     first run, ~20 GB model download). The model loads once for all scenes. GPUs under 20 GB use 4-bit weights
+     plus CPU offload.
+   - Anything else: Pollinations (watermarked, 1 image every 45 s).
+   Images are cached in `work/`, so a re-run only regenerates the missing ones.
 3. **Post copy.** Write `post.txt` in that dir with a title, a 1–2 line caption and 5 hashtags.
 4. **Check.** Pull one frame (`ffmpeg -ss 3 -i final.mp4 -frames:v 1 work/check.png`), look at it,
    and fix any caption overlap or bad image by editing that scene's prompt, deleting `work/s<i>.jpg`
@@ -70,10 +75,15 @@ Series config shape:
 
 ## Hands-off schedule (uses the same subscription)
 
-Headless runs go through `claude -p`, which uses the logged-in subscription. Example crontab line
-(daily at 9am):
+Headless runs go through `claude -p`, which uses the logged-in subscription. Daily at 9am:
+
+macOS/Linux (crontab):
 ```
 0 9 * * * cd ~/reels && ~/.local/bin/claude -p "/faceless-reels series scary-stories" --permission-mode acceptEdits --allowedTools "Bash Write Edit Read" >> ~/reels/cron.log 2>&1
+```
+Windows (Task Scheduler, run once in PowerShell):
+```
+schtasks /Create /SC DAILY /ST 09:00 /TN "faceless-reels" /TR "cmd /c cd /d %USERPROFILE%\reels && claude -p \"/faceless-reels series scary-stories\" --permission-mode acceptEdits --allowedTools \"Bash Write Edit Read\" >> cron.log 2>&1"
 ```
 Posting stays manual. Auto-posting to IG/TikTok/YouTube needs each platform's developer app and OAuth,
 which is not set up here.
